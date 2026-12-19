@@ -1,5 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import http from "node:http";
+import https from "node:https";
 
 export type AiCapability = "text" | "image" | "video";
 export type AiProvider = "gemini" | "doubao" | "deepseek" | "openai" | "qwen";
@@ -301,9 +303,37 @@ function responseOutputText(data: any): string | undefined {
   return chunks.length ? chunks.join("\n") : undefined;
 }
 
+// Provider calls go over a fresh connection each time. fetch() reuses pooled keep-alive sockets, and the path to
+// Ark silently drops a socket idle ~20s: the next call on it fails at once with "fetch failed" (ETIMEDOUT), which
+// for video_start means "did it submit or not?" (12-19). One TCP+TLS handshake per call is cheap next to model latency.
+function freshRequest(url: string, init: RequestInit): Promise<{ ok: boolean; status: number; statusText: string; text: string }> {
+    return new Promise((resolve, reject) => {
+        const u = new URL(url);
+        const lib = u.protocol === "http:" ? http : https;
+        const headers: Record<string, string | number> = {};
+        for (const [k, v] of Object.entries((init?.headers as Record<string, string>) || {}))
+            headers[k] = v;
+        const body = init?.body;
+        if (typeof body === "string")
+            headers["content-length"] = Buffer.byteLength(body);
+        const req = lib.request(u, { method: init?.method || "GET", headers, agent: false, timeout: 300_000 }, (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () => resolve({ ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300, status: res.statusCode || 0,
+                statusText: res.statusMessage || "", text: Buffer.concat(chunks).toString("utf8") }));
+            res.on("error", reject);
+        });
+        req.on("timeout", () => req.destroy(new Error("provider request timed out")));
+        req.on("error", (e: NodeJS.ErrnoException) => reject(new Error(`fetch failed: ${e.code || e.message}`)));
+        if (typeof body === "string")
+            req.write(body);
+        req.end();
+    });
+}
 async function requestJson(url: string, init: RequestInit): Promise<any> {
-  const res = await fetch(url, init);
-  const text = await res.text();
+    const plain = init?.body === undefined || typeof init.body === "string";
+    const res: any = plain ? await freshRequest(url, init) : await fetch(url, init);
+    const text = typeof res.text === "function" ? await res.text() : res.text;
   const data = text ? JSON.parse(text) : {};
   if (!res.ok) {
     const detail = data?.error?.message || data?.message || text || res.statusText;
@@ -569,6 +599,21 @@ async function generateVideo(req: VideoGenerateRequest): Promise<any> {
   });
 }
 
+async function listVideoTasks(provider: AiProvider, model?: string): Promise<Array<{ jobId: string; status: string; model: string; createdAt: number }>> {
+    // Recent tasks on the provider account (newest first). Used to settle "did my submission go through?" after a network break.
+    const profile = providerProfile(provider, "video", model);
+    if (!profile || provider !== "doubao")
+        throw new Error(`Provider ${provider} does not support video task lookup in this router`);
+    if (!realCallsEnabled())
+        return [];
+    if (!profile.key)
+        throw new Error(`Missing API key for ${provider}`);
+    const data = await requestJson(`${trimSlash(profile.baseUrl)}/contents/generations/tasks?page_num=1&page_size=100`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${profile.key}` },
+    });
+    return (data?.items || []).map((t: any) => ({ jobId: t.id, status: t.status, model: t.model, createdAt: t.created_at }));
+}
 async function pollVideo(provider: AiProvider, jobId: string, model?: string): Promise<any> {
   const profile = providerProfile(provider, "video", model);
   if (!profile) throw new Error(`Provider ${provider} does not support video in this router`);
@@ -638,7 +683,7 @@ export const aiRuntime = {
   },
   text: { generate: generateText },
   image: { generate: generateImage },
-  video: { generate: generateVideo, poll: pollVideo },
+  video: { generate: generateVideo, poll: pollVideo, list: listVideoTasks },
   speech: { generate: generateSpeech },
 };
 

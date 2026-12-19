@@ -81,7 +81,8 @@ async function logUsage(caller: string, tool: string, result: any): Promise<void
   try {
     const { appendFile } = await import("node:fs/promises");
     const line = JSON.stringify({ at: new Date().toISOString(), caller, tool, provider: result?.provider,
-      model: result?.model, usage: result?.usage ?? result?.raw?.usage, status: result?.status });
+      model: result?.model, usage: result?.usage ?? result?.raw?.usage, status: result?.status,
+            ...(result?.jobId ? { jobId: result.jobId } : {}) });
     await appendFile(usageLogPath, line + "\n", { mode: 0o600 });
   } catch (error) {
     console.error(`usage log failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -562,6 +563,41 @@ function createServer(caller = "anonymous"): McpServer {
       }) }] };
     },
   );
+
+    server.registerTool("ecom_router_video_find", {
+        title: "Ecommerce Router Video Find",
+        description: "After a video_start whose answer was lost (network break), list provider tasks created in a time window, each marked claimed if some caller already received its jobId. No unclaimed task in the window = the submission never went through and is safe to resubmit.",
+        inputSchema: {
+            provider: providerSchema,
+            model: z.string().max(200).optional(),
+            since: z.string().max(40),
+            until: z.string().max(40),
+        },
+        annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    }, async ({ provider, model, since, until }: { provider: any; model?: string; since: string; until: string }) => {
+        const from = Date.parse(since) / 1000, to = Date.parse(until) / 1000;
+        if (!Number.isFinite(from) || !Number.isFinite(to))
+            throw new Error("since/until must be ISO timestamps");
+        const tasks = (await aiRuntime.video.list(provider, model)).filter((t: any) => t.createdAt >= from && t.createdAt <= to);
+        const claimed = new Set<string>();
+        try {
+            const { readFile } = await import("node:fs/promises");
+            for (const line of (await readFile(usageLogPath, "utf8")).split("\n")) {
+                if (!line.includes("video_"))
+                    continue;
+                try {
+                    const u = JSON.parse(line);
+                    if (u.tool === "video_start" && u.jobId) claimed.add(u.jobId);
+                    if (u.tool === "video_done" && u.status) claimed.add(u.status);
+                }
+                catch {}
+            }
+        }
+        catch { }
+        return { content: [{ type: "text", text: JSON.stringify({
+                        tasks: tasks.map((t: any) => ({ ...t, claimed: claimed.has(t.jobId) })),
+                    }) }] };
+    });
 
   server.registerTool(
     "ecom_router_video_poll",
