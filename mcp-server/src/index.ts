@@ -266,6 +266,10 @@ function configuredProviders() {
   });
 }
 
+app.get("/oauth/userinfo", requireAuth, (request, response) => {
+  response.json({ ok: true, user_open_id: callerOf(request) });
+});
+
 app.get("/health", (_request, response) => {
   response.json({
     ok: true,
